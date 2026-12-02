@@ -13,6 +13,7 @@ from types import MappingProxyType
 from .bus import Publisher, Subscriber
 from .errors import AckTimeoutError, NodeSendError, StreamRemovedError
 from .policy import StatePolicy
+from .execution import ExecutionStopped
 
 
 def _deadline(timeout):
@@ -33,6 +34,7 @@ class _Lifecycle:
             raise ValueError("interval must be finite and positive")
         self.interval = interval
         self.stop_event = stop_event
+        self.execution_context = None
         self._draining = False
         self._flushing = False
         self._inputs = []
@@ -103,8 +105,10 @@ class _Lifecycle:
 
     def _check_wait(self, deadline, stop_event):
         self._check()
+        if self.execution_context is not None:
+            self.execution_context.check()
         if self._stop.is_set() or self._cancelled(stop_event):
-            raise InterruptedError("Node acquisition cancelled")
+            raise ExecutionStopped("Node acquisition cancelled")
         if deadline is not None and monotonic() >= deadline:
             raise TimeoutError("Node acquisition timed out")
 
@@ -163,6 +167,9 @@ class _Lifecycle:
     def _checkout(self, *, batch, timeout, stop_event):
         """Obtain reserved regions. On timeout retain pins for retry or abort."""
         deadline = _deadline(timeout)
+        context = self.execution_context
+        if context is not None and context.deadline is not None:
+            deadline = context.deadline if deadline is None else min(deadline, context.deadline)
         with self._condition:
             self._manual_check()
             self._check()
@@ -472,11 +479,11 @@ class _Lifecycle:
         """Explicit terminal operation: discard unsent output and close resources."""
         return self._close(drain=False, timeout=timeout)
 
-    def close(self, *, timeout=None):
+    def close(self, *, timeout=None, flush_partial=True):
         """Drain committed output and close; False retains unfinished resources."""
-        return self._close(drain=True, timeout=timeout)
+        return self._close(drain=True, timeout=timeout, flush_partial=flush_partial)
 
-    def _close(self, *, drain, timeout=None):
+    def _close(self, *, drain, timeout=None, flush_partial=True):
         """Cancel waits and drain (including tails), or explicitly discard output.
 
         Registered endpoint resources close with Node. An unfinished close returns
@@ -506,7 +513,11 @@ class _Lifecycle:
                 self._unreleased.pop(0)
             if drain:
                 self._check(closing=True)
-                self._queue_tails()
+                if flush_partial:
+                    self._queue_tails()
+                else:
+                    for endpoint in self._outputs:
+                        endpoint._endpoint.discard_pending()
         if drain and not self._wait_sends(deadline):
             return False
         self._send_stop.set()

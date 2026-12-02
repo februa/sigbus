@@ -16,20 +16,21 @@ File/SharedMemoryの保存形式はversion 8です。旧形式の自動移行は
 
 ## WorkerとModule
 
-Moduleは`initialize()`、`run_once()`、`finalize()`を実装します。
-SigBus用の基底クラスは`sigbus.module.Module`です。Workerが停止Eventを接続します。
-`run_once()`は`RunResult.PROCESSED`、`IDLE`、`FINISHED`のいずれかを返します。
+Workerは抽象基底クラスです。RealtimeWorkerまたはSimulationWorkerを使い、
+構築時にstart=0, stop=...（データ時間の秒）を指定します。
+Stage(name, modules, plan=Periodic(rate_hz), condition=None)へ変更します。
+同一Stageは同周期で登録順、Stage間は別スレッドです。計画は構築時に固定します。
 
-StageにModuleSpecの一覧とスケジュールを渡し、WorkerにStageの一覧を渡します。
-Stage内は登録順に実行し、Stage間は別スレッドで並行実行します。
-以前の`Event(condition, interval)`は`Polling(condition, interval)`へ変更してください。
-`Event()`は`worker.wake(stage_name)`による通知待ちになりました。
-SigBusの公開が自動で通知を発生させることはありません。
+RunResultは削除しました。APのon_run_once()は戻り値なしで実装し、計画した回数で終了します。
+処理不能はStepNotProcessed、起動猶予切れはActivationDeadlineExceeded、
+明示停止はExecutionStopped、それ以外の例外は全体の異常停止です。
+Pollingは引数なしの判定関数を直接受け取ります。
+Polling(module.ready)などをStageのconditionへ渡します。Event()もconditionに渡します。
 
-実行制御は`from sigbus.worker import ModuleSpec, RunResult, Stage, Worker`、
-処理基底クラスは`from sigbus.module import Module`を使用します。
-ModuleはBusと名前からSpecへのmappingを受け取り、Nodeとendpointを管理します。
-共有Transportのcloseは、すべてのStage終了後にアプリケーションの所有者が行います。
+Moduleはon_run_once()の引数を変えずself.contextを参照できます。
+run_once(context=None)は単体実行も可能です。Moduleのon_run_onceは必須実装です。
+BusへのSpec登録、inputs / outputsの接続、詳細なフック契約は[Module](module.md)を参照してください。
+共有Transportは全Stage終了後に所有者がcloseします。
 
 ## Node、手動取得、終了処理
 
@@ -43,7 +44,8 @@ Nodeと手動APIのcommitは非同期送信への引き渡しです。公開完�
 有限生成の完了通知前には`drain()`がTrueを返すことを確認します。
 確定済みバッチの端数も公開します。停止・期限切れではFalseを返し、未送信分を保持します。
 `close()`がFalseを返した場合も資源は保持されます。再試行または明示的なdiscardが必要です。
-Moduleは正常終了時にdrain/close、停止時にdiscardを行います。
+Moduleは正常終了時にclose(flush_partial=False)、停止時にdiscardを行います。
+端数が必要なら計画内で明示的にdrainし、後段の処理回数も対応させてください。
 
 NodeのFrame取得はStream間のrate_hz一致、Batch取得はbatch_size/rate_hz一致を要求します。
 Stateはこの比較から除外します。Batch書き込みには全Frameのtimestampsを明示します。

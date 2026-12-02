@@ -3,12 +3,6 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 
-class RunResult(Enum):
-    PROCESSED = "processed"
-    IDLE = "idle"
-    FINISHED = "finished"
-
-
 class State(Enum):
     NEW = "new"
     STARTING = "starting"
@@ -22,17 +16,24 @@ class State(Enum):
 @dataclass
 class Stats:
     executions: int = 0
-    processed: int = 0
-    idle: int = 0
-    skipped: int = 0
+    completed: int = 0
+    not_processed: int = 0
+    interrupted: int = 0
     processing_seconds: float = 0.0
     max_processing_seconds: float = 0.0
+
+
+@dataclass(frozen=True)
+class StepFailure:
+    target_time: object
+    exception: Exception
 
 
 @dataclass
 class Report:
     state: State = State.NEW
     stats: Stats = field(default_factory=Stats)
+    failures: list[StepFailure] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 

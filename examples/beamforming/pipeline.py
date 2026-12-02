@@ -4,6 +4,8 @@ Run from the repository root (see README).
 Nodes reserve endpoint groups; successful AP passes commit before deferred send.
 """
 from dataclasses import dataclass
+from fractions import Fraction
+from math import ceil
 import argparse
 import json
 from operator import index
@@ -16,7 +18,8 @@ import numpy as np
 from sigbus import (Bus, StateSpec, StreamSpec, FIFOPolicy,
                     InProcessTransport,
                     FileTransport, SharedMemoryTransport)
-from sigbus.worker import Worker, Stage, ModuleSpec, Periodic, RunResult
+from sigbus.worker import SimulationWorker, Stage, ModuleSpec, ExecutionStep
+from sigbus import ExecutionStopped
 from sigbus.module import Module as BaseModule
 
 
@@ -57,11 +60,16 @@ class ProcessingError(Exception):
 class Module(BaseModule):
     """Demo-specific counters and fallback handling; lifecycle is library-owned."""
     def __init__(self, bus, specs, config):
-        super().__init__(bus, specs, interval=config.poll_interval)
+        super().__init__(bus, inputs=self.input_connections,
+                         outputs=self.output_connections, interval=config.poll_interval)
         self.config = config
         self.done = Flag()
         self.published = 0
         self.processing_errors = 0
+        self.calls = 0
+        self.planned_calls = None
+        self.final_dependencies = ()
+        self.final_group = 1
 
     def calculate(self, out, function, *args, fallback=0):
         try:
@@ -72,14 +80,24 @@ class Module(BaseModule):
         out.payload[...] = value  # Define the entire output, including on failure.
         return value
 
-    def run_once(self):
+    def on_run_once(self):
+        self.calls += 1
+        if self.done.is_set():
+            return
+        # The finite demo explicitly waits for final snapshots. This is its data
+        # contract, not a Worker rule for State or completion.
+        if self.planned_calls is not None and self.calls == self.planned_calls - self.final_group + 1:
+            for dependency in self.final_dependencies:
+                while not dependency.wait(self.config.poll_interval):
+                    if self.stop_event.is_set():
+                        raise ExecutionStopped("demo stopped while waiting for final snapshot")
         return self.step()
 
     def finish(self):
         if not self.drain():
-            raise InterruptedError('pipeline stopped before publication completed')
+            raise ExecutionStopped('pipeline stopped before publication completed')
         self.done.set()
-        return RunResult.FINISHED
+        return None
 
 
 def position_stub(channels):
@@ -109,7 +127,9 @@ def beam_stub(signal, weights):
 
 
 class Position(Module):
-    def initialize(self):
+    input_connections = {}
+    output_connections = {'position': 'position'}
+    def on_initialize(self):
         self.out = self.publisher('position')
         self.node = self.make_node(publishers=(self.out,))
 
@@ -121,11 +141,13 @@ class Position(Module):
 
 
 class Sound(Module):
+    input_connections = {}
+    output_connections = {'sound': 'sound'}
     def __init__(self, bus, specs, config, *, signal_done):
         super().__init__(bus, specs, config)
         self.signal_done = signal_done
 
-    def initialize(self):
+    def on_initialize(self):
         self.out = self.publisher('sound')
         self.node = self.make_node(publishers=(self.out,))
 
@@ -135,15 +157,17 @@ class Sound(Module):
         with self.node.acquire(timestamp=self.published) as frames:
             self.calculate(frames[self.out], sound_stub, self.published)
         self.published += 1
-        return RunResult.PROCESSED
+        return None
 
 
 class Steering(Module):
+    input_connections = {'sound': 'sound', 'position': 'position'}
+    output_connections = {'steering': 'steering'}
     def __init__(self, bus, specs, config, *, sound_done):
         super().__init__(bus, specs, config)
         self.sound_done = sound_done
 
-    def initialize(self):
+    def on_initialize(self):
         self.sound = self.subscriber('sound')
         self.position = self.subscriber('position')
         self.out = self.publisher('steering')
@@ -158,11 +182,13 @@ class Steering(Module):
             self.calculate(frames[self.out], steering_stub, position.payload, sound.payload)
             self.sound_generations.append(sound.generation)
         self.published += 1
-        return self.finish() if finished else RunResult.PROCESSED
+        return self.finish() if finished else None
 
 
 class Signal(Module):
-    def initialize(self):
+    input_connections = {'position': 'position', 'sound': 'sound'}
+    output_connections = {'signal': 'signal'}
+    def on_initialize(self):
         self.position = self.subscriber('position')
         self.sound = self.subscriber('sound')
         self.out = self.publisher('signal', policy=FIFOPolicy(overflow='block', no_readers='proceed'))
@@ -173,7 +199,7 @@ class Signal(Module):
             self.calculate(frames[self.out], signal_stub, self.published,
                            frames[self.position].payload, frames[self.sound].payload)
         self.published += 1
-        return self.finish() if self.published == self.config.blocks else RunResult.PROCESSED
+        return self.finish() if self.published == self.config.blocks else None
 
 
 def covariance_stub(signal, previous):
@@ -183,7 +209,9 @@ def covariance_stub(signal, previous):
 
 
 class Covariance(Module):
-    def initialize(self):
+    input_connections = {'signal': 'signal'}
+    output_connections = {'covariance': 'covariance'}
+    def on_initialize(self):
         self.signal = self.subscriber('signal')
         self.out = self.publisher('covariance')
         self.node = self.make_node(subscribers=(self.signal,), publishers=(self.out,))
@@ -200,43 +228,45 @@ class Covariance(Module):
         self.integrated = updated
         self.received_sequences.append(sequence)
         self.published += 1
-        return self.finish() if self.published == self.config.blocks else RunResult.PROCESSED
+        return self.finish() if self.published == self.config.blocks else None
 
 
 class Weights(Module):
+    input_connections = {'covariance': 'covariance', 'steering': 'steering'}
+    output_connections = {'weights': 'weights'}
     def __init__(self, bus, specs, config, *, covariance_done, steering_done):
         super().__init__(bus, specs, config)
         self.covariance_done = covariance_done
         self.steering_done = steering_done
 
-    def initialize(self):
+    def on_initialize(self):
         self.covariance = self.subscriber('covariance')
         self.steering = self.subscriber('steering')
         self.out = self.publisher('weights')
         self.node = self.make_node(subscribers=(self.covariance, self.steering), publishers=(self.out,))
         self.last_input_generations = None
-        self.inputs = self.outputs = None
+        self.held_inputs = self.held_outputs = None
         self.next_frequency = 0
         self.calculation_passes = []
 
     def step(self):
-        if self.inputs is None:
+        if self.held_inputs is None:
             # Finite-demo termination: start one last full calculation after both
             # producers finish. No value-change detection is involved.
             self.final_pass = (self.covariance_done.is_set()
                                and self.steering_done.is_set())
             self.node.reserve("subscribe")
-            self.inputs = self.node.checkout()
-            covariance = self.inputs[self.covariance]
+            self.held_inputs = self.node.checkout()
+            covariance = self.held_inputs[self.covariance]
             self.node.reserve("publish", timestamp=covariance.timestamp)
-            self.outputs = self.node.checkout()
+            self.held_outputs = self.node.checkout()
             self.next_frequency = 0
             self.pass_ticks = 0
             self.pass_failed = False
 
-        covariance = self.inputs[self.covariance]
-        steering = self.inputs[self.steering]
-        out = self.outputs[self.out]
+        covariance = self.held_inputs[self.covariance]
+        steering = self.held_inputs[self.steering]
+        out = self.held_outputs[self.out]
         end = min(self.next_frequency + self.config.frequencies_per_tick,
                   self.config.frequencies)
         try:
@@ -252,28 +282,27 @@ class Weights(Module):
         self.pass_ticks += 1
         self.next_frequency = end
         if end < self.config.frequencies:
-            return RunResult.PROCESSED  # Hold both input snapshots and output slot.
+            return None  # Hold both input snapshots and output slot.
 
         generations = (covariance.generation, steering.generation)
         self.node.commit()   # Only a complete filter (or full fallback) is published.
         self.node.complete()
-        self.inputs = self.outputs = None
+        self.held_inputs = self.held_outputs = None
         self.last_input_generations = generations
         self.calculation_passes.append({'ticks': self.pass_ticks,
                                         'input_generations': generations,
                                         'fallback': self.pass_failed})
         self.published += 1
-        return self.finish() if self.final_pass else RunResult.PROCESSED
+        return self.finish() if self.final_pass else None
 
-    def finalize(self):
-        try:
-            super().finalize()  # Aborts unfinished checkout on cancellation.
-        finally:
-            self.inputs = self.outputs = None
+    def on_finalize(self):
+        self.held_inputs = self.held_outputs = None
 
 
 class Beam(Module):
-    def initialize(self):
+    input_connections = {'signal': 'signal', 'weights': 'weights'}
+    output_connections = {'beam': 'beam'}
+    def on_initialize(self):
         self.signal = self.subscriber('signal')  # independent FIFO reader
         self.weights = self.subscriber('weights')
         self.out = self.publisher('beam', policy=FIFOPolicy(overflow='block', no_readers='proceed'))
@@ -289,7 +318,7 @@ class Beam(Module):
         self.received_sequences.append(sequence)
         self.weight_generations.append(generation)
         self.published += 1
-        return self.finish() if self.published == self.config.blocks else RunResult.PROCESSED
+        return self.finish() if self.published == self.config.blocks else None
 
 
 class PowerAverager:
@@ -323,8 +352,10 @@ class PowerAverager:
 
 
 class Spectrum(Module):
+    input_connections = {'beam': 'beam'}
+    output_connections = {'spectrum': 'spectrum'}
     """Consume every beam block; publish the current display value as state."""
-    def initialize(self):
+    def on_initialize(self):
         self.beam = self.subscriber('beam')
         self.out = self.publisher('spectrum')
         self.node = self.make_node(subscribers=(self.beam,), publishers=(self.out,))
@@ -360,16 +391,18 @@ class Spectrum(Module):
             if self.config.display == 'average':
                 self.publish_window(self.averager.flush(), timestamp)
             return self.finish()
-        return RunResult.PROCESSED
+        return None
 
 
 class Display(Module):
+    input_connections = {'spectrum': 'spectrum'}
+    output_connections = {}
     def __init__(self, bus, specs, config, *, spectrum_done):
         super().__init__(bus, specs, config)
         # Finite-demo termination only; this flag never triggers a redraw.
         self.spectrum_done = spectrum_done
 
-    def initialize(self):
+    def on_initialize(self):
         self.spectrum = self.subscriber('spectrum')
         self.node = self.make_node(subscribers=(self.spectrum,))
         self.windows = []
@@ -388,14 +421,13 @@ class Display(Module):
         self.windows.append(window)
         if not self.config.quiet:
             print(f"spectrum ({window['samples']} samples): {np.round(window['power'], 3)}")
-        return self.finish() if finished else RunResult.PROCESSED
+        return self.finish() if finished else None
 
 
 
 class Pipeline:
     def __init__(self, transport, config):
         self.config = config
-        self.bus = Bus(transport)
         self.specs = {
             'position': StateSpec('position', (config.channels, 3), 'f8', slots=1),
             'sound': StateSpec('sound', (), 'f8'),
@@ -407,6 +439,7 @@ class Pipeline:
             'spectrum': StateSpec('spectrum', (), np.dtype([
                 ('samples', 'i8'), ('power', 'f8', (config.directions,))])),
         }
+        self.bus = Bus(transport, specs=self.specs)
         # name: (Module class, rate_hz, completion-argument -> producer name).
         # Producers precede their completion dependents for construction only;
         # every Stage still runs concurrently and connects data in initialize().
@@ -428,10 +461,43 @@ class Pipeline:
                           for argument, producer in dependencies.items()}
             self.modules[name] = module_type(self.bus, self.specs, config, **completion)
 
-        self.worker = Worker([
-            Stage(name, [ModuleSpec(name, self.modules[name])], Periodic(rate_hz))
-            for name, (_, rate_hz, _) in definitions.items()
-        ])
+        duration = Fraction(config.blocks, 1) / Fraction(str(config.signal_hz))
+        sound_calls = max(1, ceil(duration * Fraction(str(config.sound_hz)))) + 1
+        weights_ticks = ceil(config.frequencies / config.frequencies_per_tick)
+        weights_calls = (max(1, ceil(duration * Fraction(str(config.weights_hz)) / weights_ticks)) + 1) * weights_ticks
+        counts = {
+            'position': 1, 'signal': config.blocks, 'sound': sound_calls,
+            'steering': sound_calls, 'covariance': config.blocks,
+            'weights': weights_calls, 'beam': config.blocks, 'spectrum': config.blocks,
+            'display': max(1, ceil(duration / Fraction(str(config.display_interval)))) + 1,
+        }
+        dependencies = {
+            'sound': ('signal',), 'steering': ('sound',),
+            'weights': ('covariance', 'steering'), 'display': ('spectrum',),
+        }
+        for name, module in self.modules.items():
+            module.planned_calls = counts[name]
+            module.final_dependencies = tuple(self.modules[p].done for p in dependencies.get(name, ()))
+        self.modules['weights'].final_group = weights_ticks
+
+        # Fixed finite plans, including a final snapshot pass for State readers.
+        # FIFO consumers process exactly one source block per planned call.
+        @dataclass(frozen=True)
+        class DemoPlan:
+            count: int
+            rate: float
+            def steps(self, *, start, stop):
+                period = 1 / Fraction(str(self.rate))
+                for index in range(self.count):
+                    yield ExecutionStep(index, index * period, period)
+
+        plans = {name: DemoPlan(counts[name], rate)
+                 for name, (_, rate, _) in definitions.items()}
+        end = max(Fraction(plan.count, 1) / Fraction(str(plan.rate)) for plan in plans.values())
+        self.worker = SimulationWorker([
+            Stage(name, [ModuleSpec(name, self.modules[name])], plans[name])
+            for name in definitions
+        ], stop=end)
 
     def run(self):
         expired = Flag()
@@ -458,7 +524,7 @@ class Pipeline:
             'final_weights_inputs': self.modules['weights'].last_input_generations,
             'windows': self.modules['spectrum'].windows,
             'displayed_windows': self.modules['display'].windows,
-            'idle_calls': {name: r.stats.idle for name, r in reports.items()},
+            'unprocessed_calls': {name: r.stats.not_processed for name, r in reports.items()},
             'processing_errors': {name: m.processing_errors for name, m in self.modules.items()},
         }
 

@@ -19,11 +19,11 @@ python3 -m venv .venv
 
 処理と資源管理は`sigbus.module.Module`、実行制御は`sigbus.worker.Worker`に分けています。
 どちらもSigBus本体に含まれ、別パッケージのインストールは不要です。
-詳しくは[WorkerとModule](docs/worker.md)を参照してください。
+再利用可能なAPの定義は[Module](docs/module.md)、実行制御は[WorkerとModule](docs/worker.md)を参照してください。
 
 ```python
 from sigbus.module import Module
-from sigbus.worker import Worker, Stage, ModuleSpec, Periodic, RunResult
+from sigbus.worker import RealtimeWorker, SimulationWorker, Stage, ModuleSpec, Periodic
 ```
 
 ## 基本使用例
@@ -55,6 +55,8 @@ batch_size=1（既定）は従来どおり毎回公開します。取得はwith�
 subscriber.acquire()は各Subscriberの未読を取得し、正常・例外を問わずwith終了を読了と扱います。
 
 ## ストリームと状態をSpecで区別する
+
+スカラー・配列・構造化dtype・バス一覧の例は[Spec定義パターン](docs/specs.md)を参照してください。
 
 - `StreamSpec(..., slots=None, rate_hz=100)` は従来のストリームです。slots省略時はTransportの容量を使い、
   明示した場合はSpecを優先します。FIFO／Latest／Syncの読了規約は変わりません。

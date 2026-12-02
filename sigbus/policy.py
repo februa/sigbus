@@ -35,6 +35,7 @@ class PollingWait:
     interval: float = 0.001
     timeout: float | None = None
     stop_event: Event | None = None
+    execution_context: object = None
 
     def __post_init__(self):
         if not math.isfinite(self.interval) or self.interval <= 0:
@@ -49,6 +50,8 @@ class PollingWait:
         first = True
         with ExitStack() as stack:
             while True:
+                if self.execution_context is not None:
+                    self.execution_context.check()
                 if self.stop_event is not None and self.stop_event.is_set():
                     raise InterruptedError("frame acquisition cancelled")
                 if not first and deadline is not None and monotonic() >= deadline:
@@ -59,6 +62,8 @@ class PollingWait:
                     frame = stack.enter_context(factory())
                 except BlockingIOError:
                     delay = self.interval
+                    if self.execution_context is not None and self.execution_context.deadline is not None:
+                        delay = min(delay, max(0, self.execution_context.deadline - monotonic()))
                     if deadline is not None:
                         remaining = deadline - monotonic()
                         if remaining <= 0:

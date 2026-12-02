@@ -1,17 +1,30 @@
-from .policy import FIFOPolicy, StatePolicy
-from .stream import StateSpec
+from .policy import FIFOPolicy, StatePolicy, PollingWait
+from .stream import StateSpec, StreamSpec
+from types import MappingProxyType
 from .resources import EndpointResources
 from contextlib import contextmanager
 
 
 class Bus:
-    def __init__(self, adapter, *, policy=None):
+    def __init__(self, adapter, *, specs=None, policy=None):
+        catalog = dict(specs or {})
+        for name, spec in catalog.items():
+            if not isinstance(spec, (StreamSpec, StateSpec)):
+                raise TypeError("bus specs must contain StreamSpec or StateSpec values")
+            if name != spec.name:
+                raise ValueError("bus spec keys must match their communication data names")
+        self._specs = MappingProxyType(catalog)
         if policy is not None and not (callable(getattr(policy, "open_stream", None))
                                        and callable(getattr(policy, "acquire", None))):
             raise TypeError("policy must be a communication Policy; pass waiting methods as "
                             "FIFOPolicy(wait=PollingWait(...)), for example")
         self._adapter = adapter
         self._policy = policy
+
+    @property
+    def specs(self):
+        """Read-only communication data catalog; construction does not open streams."""
+        return self._specs
 
     def _open(self, stream_spec, mode, policy):
         policy = self._policy if policy is None else policy
@@ -53,6 +66,7 @@ class _NodeEndpoint:
     _manual_session = None
     _direct_active = False
     _stop_event = None
+    _execution_context = None
 
     @property
     def spec(self):
@@ -67,6 +81,21 @@ class _NodeEndpoint:
         self._stop_event = event
         if self._manual_session is not None:
             self._manual_session.stop_event = event
+
+    @property
+    def execution_context(self):
+        return self._execution_context
+
+    @execution_context.setter
+    def execution_context(self, context):
+        self._execution_context = context
+        if self._manual_session is not None:
+            self._manual_session.execution_context = context
+
+    def _acquire_with_context(self, factory):
+        if self.execution_context is None:
+            return self._policy.acquire(factory)
+        return PollingWait(execution_context=self.execution_context).acquire(factory)
 
     @property
     def closed(self):
@@ -94,6 +123,7 @@ class _NodeEndpoint:
             if self._manual_session is None:
                 from .node import _Lifecycle
                 session = _Lifecycle(stop_event=self.stop_event)
+                session.execution_context = self.execution_context
                 session._resource_owner = self
                 collection = session._outputs if isinstance(self, Publisher) else session._inputs
                 collection.append(self)
@@ -140,12 +170,14 @@ class _NodeEndpoint:
     def discard(self, *, timeout=None):
         return self._session().discard(timeout=timeout)
 
-    def close(self, *, timeout=None):
+    def close(self, *, timeout=None, flush_partial=True):
         if self.closed:
             return True
         self._check_node()
         if self._manual_session is not None:
-            return self._manual_session.close(timeout=timeout)
+            return self._manual_session.close(timeout=timeout, flush_partial=flush_partial)
+        if not flush_partial and isinstance(self, Publisher):
+            self._endpoint.discard_pending()
         self._resources.close(self)
         return True
 
@@ -159,10 +191,16 @@ class Publisher(_NodeEndpoint):
     def acquire(self, timestamp):
         self._check_direct()
         if isinstance(self._policy, StatePolicy):
-            lease = self._policy.acquire_write(self._endpoint, timestamp)
+            lease = self._state_write(timestamp)
         else:
-            lease = self._policy.acquire(lambda: self._endpoint.acquire(timestamp))
+            lease = self._acquire_with_context(lambda: self._endpoint.acquire(timestamp))
         return _GuardedLease(self, lease)
+
+    @contextmanager
+    def _state_write(self, timestamp):
+        with self._endpoint.write_request():
+            with self._acquire_with_context(lambda: self._endpoint.acquire(timestamp)) as frame:
+                yield frame
 
     def has_pending(self) -> bool:
         return self._endpoint.has_pending()
@@ -196,12 +234,12 @@ class Subscriber(_NodeEndpoint):
 
     def acquire(self):
         self._check_direct()
-        return _GuardedLease(self, self._policy.acquire(self._endpoint.acquire))
+        return _GuardedLease(self, self._acquire_with_context(self._endpoint.acquire))
 
     def acquire_batch(self):
         """Acquire the unread part of one published slot, without crossing slots."""
         self._check_direct()
-        return _GuardedLease(self, self._policy.acquire(self._endpoint.acquire_batch))
+        return _GuardedLease(self, self._acquire_with_context(self._endpoint.acquire_batch))
 
     def ack(self):
         """Respond without completing or releasing the current lease."""

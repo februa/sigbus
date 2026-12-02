@@ -35,9 +35,10 @@ SigBus用Moduleはsigbus.moduleに配置し、Workerとの相互importやアダ�
 Workerはライフサイクルと停止接続の契約を呼び、通信の実装には依存しない。
 ModuleはNode/未移管endpointの所有、Worker停止とNode待機の接続、正常時のdrain、
 異常時の明示破棄と資源解放を提供する。Node未使用のendpointも後始末できる。
-APはinitializeとrun_once/step内に接続とwith node.acquire()を明示する。
+APはon_initializeとon_run_once内に接続とwith node.acquire()を明示する。
 暗黙のacquire、process(frames)呼び出し、bindingsは導入しない。
-Spec一覧とModule内の名前による接続を維持する。
+BusがSpec一覧を保持し、構成側がAP内の入力名・出力名を通信データ名へ対応付ける。
+Moduleの公開APIとフックの契約は[module.md](module.md)を参照。
 
 ## 手動操作を基本とするNodeの状態遷移
 
@@ -89,3 +90,13 @@ BatchモードのStream配信は1 slot全体をBatchとして取得し、一括c
 複数Publisherの場合はNode.reserve/acquire_batchのtimestampsにendpoint→timestamp列のmappingを指定できる。
 確定済み端数があるPublisherのBatch書き込みは拒否し、先にdrain/flushする。
 端数・途中まで読了したBatchも取得でき、有効件数とtimestampを返す。時間整列や不足補充はしない。
+
+## Workerのデータ時間計画との接続
+
+Workerは構築時に実行計画を固定し、RealtimeWorkerとSimulationWorkerで待機動作を分ける。
+Module.run_once(context=None)はself.contextを提供し、管理下の取得へ期限・停止を接続する。
+RunResultは廃止し、処理不能をStepNotProcessedで報告する。模擬の入力待ちは期限なし。
+対象時刻のデータ選択・Stateの適用時刻はデータ契約に属し、Workerは規定しない。
+Moduleはclose(flush_partial=False)で完全な公開単位の送信を待ち、端数は破棄する。
+端数を処理する場合は計画内で明示的にdrainする。Node.closeの既定動作は維持する。
+詳細は[Worker](worker.md)を参照。

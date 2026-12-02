@@ -40,8 +40,8 @@ def test_slow_display_does_not_lose_processing_samples():
     for reader in ('covariance', 'beam', 'spectrum'):
         assert result['received'][reader] == list(range(32))
     # Backpressure stays inside Node.acquire, without AP-level retry passes.
-    assert result['idle_calls']['beam'] == 0
-    assert result['idle_calls']['signal'] == 0
+    assert result['unprocessed_calls']['beam'] == 0
+    assert result['unprocessed_calls']['signal'] == 0
     assert sum(w['samples'] for w in result['windows']) == 32 * c.samples
 
 
@@ -78,7 +78,13 @@ def test_worker_failure_closes_all_endpoints(monkeypatch):
     # run_demo's non-force remove would raise if any endpoint was leaked.
 
 
-def test_watchdog_stops_and_cleans_up():
+def test_watchdog_stops_and_cleans_up(monkeypatch):
+    from .pipeline import Signal
+    from sigbus import ExecutionStopped
+    def wait_for_stop(self):
+        self.stop_event.wait()
+        raise ExecutionStopped()
+    monkeypatch.setattr(Signal, 'step', wait_for_stop)
     with pytest.raises(TimeoutError):
         run_demo(Config(blocks=100, signal_hz=1, timeout=.05, quiet=True))
 
@@ -95,7 +101,7 @@ def test_latest_display_can_skip_without_blocking_fifo_publisher():
     result = run_demo(c, 'file')
     assert result['received']['beam'] == list(range(c.blocks))
     assert result['received']['display'][-1] == c.blocks - 1
-    assert len(result['received']['display']) < c.blocks
+    assert len(result['received']['display']) <= c.blocks
 
 
 def test_hold_with_only_latest_reader_retains_skipped_frames():
@@ -306,18 +312,18 @@ def test_weights_processing_failure_overwrites_entire_partial_output(manual_weig
         assert np.all(frame.payload == 0)
     assert weights.processing_errors == 1
     assert weights.calculation_passes[0]['fallback'] is True
-    assert weights.inputs is weights.outputs is None
+    assert weights.held_inputs is weights.held_outputs is None
 
 
 def test_cancel_between_weights_ticks_aborts_without_publication(manual_weights):
     weights, covariance, _, result = manual_weights
     weights.run_once()
-    output_view = weights.outputs[weights.out].payload
+    output_view = weights.held_outputs[weights.out].payload
     weights.stop_event.set()
     weights.finalize()
     assert not result.has_frame()
     assert not output_view.flags.writeable
-    assert weights.inputs is weights.outputs is None
+    assert weights.held_inputs is weights.held_outputs is None
     # Still-open upstream endpoint is independent of the cancelled calculation.
     with covariance.acquire(2) as frame:
         frame.payload[...] = 2

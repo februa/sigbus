@@ -1,126 +1,67 @@
-"""Nonblocking execution conditions. Times use the Worker's monotonic clock."""
+"""Immutable data-time plans and independent activation conditions."""
 from dataclasses import dataclass
-from threading import Event as Notification
+from fractions import Fraction
 import math
-from typing import Callable, Protocol
+from typing import Protocol, Iterator, Callable
 
 
-class Condition(Protocol):
-    def ready(self, now: float) -> bool: ...
-    def next_check(self) -> float:
-        """Earliest next check time, or infinity to wait for an explicit wake."""
-        ...
-    def after_run(self, finished_at: float) -> int:
-        """Update scheduling state and return the number of skipped starts."""
-        ...
+def data_time(value):
+    if not math.isfinite(value):
+        raise ValueError("data time must be finite")
+    return Fraction(str(value)) if isinstance(value, float) else Fraction(value)
 
 
-class Schedule(Protocol):
-    def bind(self, stage: object, start: float) -> Condition:
-        """Create a fresh condition after all modules have initialized."""
-        ...
+@dataclass(frozen=True)
+class ExecutionStep:
+    index: int
+    target_time: Fraction
+    activation_window: Fraction
+
+    def __post_init__(self):
+        object.__setattr__(self, "target_time", data_time(self.target_time))
+        object.__setattr__(self, "activation_window", data_time(self.activation_window))
+        if self.index < 0 or self.activation_window <= 0:
+            raise ValueError("step index must be nonnegative and window positive")
 
 
-def _positive(value, name):
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be finite and positive")
+class ExecutionPlan(Protocol):
+    def steps(self, *, start, stop) -> Iterator[ExecutionStep]: ...
 
 
 @dataclass(frozen=True)
 class Periodic:
     rate_hz: float
+    phase: float = 0
 
     def __post_init__(self):
-        _positive(self.rate_hz, "rate_hz")
-        _positive(1 / self.rate_hz, "period")
+        if data_time(self.rate_hz) <= 0:
+            raise ValueError("rate_hz must be positive")
+        data_time(self.phase)
 
-    def bind(self, stage, start):
-        return _PeriodicCondition(start, 1 / self.rate_hz)
-
-
-@dataclass
-class _PeriodicCondition:
-    deadline: float
-    period: float
-
-    def ready(self, now):
-        return now >= self.deadline
-
-    def next_check(self):
-        return self.deadline
-
-    def after_run(self, finished_at):
-        self.deadline += self.period
-        skipped = max(0, math.ceil((finished_at - self.deadline) / self.period))
-        self.deadline += skipped * self.period
-        return skipped
+    def steps(self, *, start, stop):
+        start, stop = data_time(start), data_time(stop)
+        period = 1 / data_time(self.rate_hz)
+        phase = data_time(self.phase)
+        first = math.ceil((start - phase) / period)
+        tick = first
+        while (target := phase + tick * period) < stop:
+            yield ExecutionStep(tick - first, target, period)
+            tick += 1
 
 
 @dataclass(frozen=True)
 class Polling:
-    """Poll a non-consuming predicate created by condition(stage).
-
-    Check again after interval, including after a run, to bound empty spinning.
-    The factory runs after initialize(), so it may access module-owned endpoints.
-    """
+    """A no-argument, non-consuming predicate, called after initialization."""
     condition: Callable
     interval: float = 0.001
 
     def __post_init__(self):
         if not callable(self.condition):
-            raise TypeError("condition must be a factory(stage) returning a predicate")
-        _positive(self.interval, "interval")
-
-    def bind(self, stage, start):
-        predicate = self.condition(stage)
-        if not callable(predicate):
-            raise TypeError("condition factory must return a callable predicate")
-        return _PredicateCondition(predicate, self.interval, start)
-
-
-@dataclass
-class _PredicateCondition:
-    predicate: Callable
-    interval: float
-    deadline: float
-
-    def ready(self, now):
-        if now < self.deadline:
-            return False
-        self.deadline = now + self.interval
-        return bool(self.predicate())
-
-    def next_check(self):
-        return self.deadline
-
-    def after_run(self, finished_at):
-        self.deadline = finished_at + self.interval
-        return 0
+            raise TypeError("condition must be a callable predicate")
+        if not math.isfinite(self.interval) or self.interval <= 0:
+            raise ValueError("interval must be finite and positive")
 
 
 @dataclass(frozen=True)
 class Event:
-    """Wait indefinitely for Worker.wake(stage); no predicate or polling.
-
-    Notifications coalesce. A notification during execution requests another pass.
-    Notifications before initialization completes are retained by Worker.
-    """
-    def bind(self, stage, start, *, notification=None):
-        return _NotificationCondition(notification if notification is not None else Notification())
-
-
-@dataclass
-class _NotificationCondition:
-    notification: Notification
-
-    def ready(self, now):
-        if not self.notification.is_set():
-            return False
-        self.notification.clear()
-        return True
-
-    def next_check(self):
-        return math.inf
-
-    def after_run(self, finished_at):
-        return 0
+    """One coalesced notification permits one planned pass."""
